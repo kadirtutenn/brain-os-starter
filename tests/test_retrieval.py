@@ -236,5 +236,10 @@ def test_refresh_only_rewrites_projections_of_changed_documents(tmp_path):
     assert index.refresh()["files_deleted"] == 1
     with index._connect() as db:
         assert db.execute(key_of).fetchall() == before
+        assert not db.execute(
+            "SELECT feature,df FROM feature_df WHERE df>0 EXCEPT "
+            "SELECT feature,count(*) FROM sparse_features GROUP BY feature").fetchall()
+        assert db.execute("SELECT count(*) FROM feature_df WHERE df>0").fetchone()[0] == db.execute(
+            "SELECT count(DISTINCT feature) FROM sparse_features").fetchone()[0]
         assert not db.execute("SELECT 1 FROM chunk_fts WHERE chunk_fts MATCH 'zebra'").fetchone()
     assert index.verify()["ok"]

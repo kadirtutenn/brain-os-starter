@@ -71,7 +71,12 @@ CREATE TABLE IF NOT EXISTS sparse_features (
     weight REAL NOT NULL,
     PRIMARY KEY(chunk_key, feature)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_sparse_feature ON sparse_features(feature);
+-- Number of chunks containing each feature, maintained on chunk insert/delete
+-- so query-time IDF is a primary-key lookup instead of a count per feature.
+CREATE TABLE IF NOT EXISTS feature_df (
+    feature TEXT PRIMARY KEY,
+    df INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS fingerprints (
     fingerprint_id TEXT PRIMARY KEY,
     concept_id TEXT NOT NULL REFERENCES concepts(concept_id) ON DELETE CASCADE,

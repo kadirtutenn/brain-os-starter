@@ -27,7 +27,7 @@ from runtime.ranking.hybrid import RANKER_VERSION
 from runtime.retrieval.schema import SCHEMA_SQL, SCHEMA_VERSION
 from runtime.retrieval.tokenize import TOKENIZER_VERSION, normalized_words, searchable_terms
 
-BRAINVECTOR_VERSION = "1.1.0"
+BRAINVECTOR_VERSION = "1.2.0"
 RECEIPT_TTL_DAYS = 14
 DEFAULT_CANDIDATES = 60
 
@@ -129,6 +129,7 @@ class RetrievalIndex:
                 # Older generations keyed these projections differently; refresh()
                 # reindexes every concept because its brainvector_version is stale.
                 db.execute("DROP TABLE IF EXISTS sparse_features")
+                db.execute("DROP TABLE IF EXISTS feature_df")
                 db.execute("DELETE FROM chunk_fts")
             db.executescript(SCHEMA_SQL)
             state = {
@@ -147,10 +148,12 @@ class RetrievalIndex:
     def _markdown_files(self) -> list[Path]:
         if not self.store.is_dir():
             raise FileNotFoundError(f"Brain Store not found: {self.store}")
-        return sorted(
-            path for path in self.store.rglob("*.md")
-            if ".git" not in path.parts and not any(part.startswith(".") for part in path.relative_to(self.store).parts)
-        )
+        files: list[Path] = []
+        for root, dirs, names in os.walk(self.store):
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
+            files.extend(Path(root, name) for name in names
+                         if name.endswith(".md") and not name.startswith("."))
+        return sorted(files)
 
     def _file_state(self, path: Path) -> tuple[str, int]:
         raw = path.read_bytes()
@@ -161,6 +164,9 @@ class RetrievalIndex:
             "SELECT chunk_id FROM chunks WHERE concept_id=?", (concept_id,)
         )]
         db.executemany("DELETE FROM chunk_fts WHERE rowid=?", keys)
+        db.executemany(
+            "UPDATE feature_df SET df=df-1 WHERE feature IN "
+            "(SELECT feature FROM sparse_features WHERE chunk_key=?)", keys)
         db.executemany("DELETE FROM sparse_features WHERE chunk_key=?", keys)
         db.execute("DELETE FROM concepts WHERE concept_id=?", (concept_id,))
 
@@ -236,6 +242,10 @@ class RetrievalIndex:
         db.executemany(
             "INSERT INTO sparse_features VALUES (?,?,?)",
             [(ckey, feature, count / max_tf) for feature, count in weighted.items()],
+        )
+        db.executemany(
+            "INSERT INTO feature_df VALUES (?,1) ON CONFLICT(feature) DO UPDATE SET df=df+1",
+            [(feature,) for feature in weighted],
         )
 
     def _upsert_fingerprint(
@@ -327,6 +337,7 @@ class RetrievalIndex:
             db.execute("DELETE FROM retrieval_runs")
             db.execute("DELETE FROM chunk_fts")
             db.execute("DELETE FROM sparse_features")
+            db.execute("DELETE FROM feature_df")
             db.execute("DELETE FROM concepts")
         self.parse_cache.clear()
         self.retrieval_cache.clear()
@@ -409,8 +420,8 @@ class RetrievalIndex:
         if feature not in cache:
             if "" not in cache:
                 cache[""] = db.execute("SELECT max(1,count(*)) FROM chunks").fetchone()[0]
-            df = db.execute("SELECT count(*) FROM sparse_features WHERE feature=?", (feature,)).fetchone()[0]
-            cache[feature] = math.log((cache[""] + 1) / (df + 1)) + 1.0
+            row = db.execute("SELECT df FROM feature_df WHERE feature=?", (feature,)).fetchone()
+            cache[feature] = math.log((cache[""] + 1) / ((row[0] if row else 0) + 1)) + 1.0
         return cache[feature]
 
     def _query_vector(self, db: sqlite3.Connection, query: str, idf: dict[str, float]) -> dict[str, float]:
