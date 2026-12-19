@@ -220,6 +220,19 @@ def test_session_capture_is_redacted_and_idempotent(tmp_path):
     assert "abc123456789012345" not in content
 
 
+def test_older_generation_index_is_dropped_and_reindexed(tmp_path):
+    index = index_for(tmp_path)
+    index.refresh()
+    with index._connect() as db:
+        db.execute("UPDATE index_state SET value='0.9.0' WHERE key='brainvector_version'")
+        db.execute("UPDATE concepts SET brainvector_version='0.9.0'")
+    reopened = RetrievalIndex(tmp_path / "store", tmp_path / "runtime" / "retrieval.sqlite", tmp_path / "cache")
+    assert reopened.status()["stale_file_count"] == 2
+    assert reopened.refresh()["files_reparsed"] == 2
+    assert reopened.verify()["ok"]
+    assert reopened.context("getUserById", project="atlas")["context_chunks"]
+
+
 def test_refresh_only_rewrites_projections_of_changed_documents(tmp_path):
     index = index_for(tmp_path)
     index.refresh()

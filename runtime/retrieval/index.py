@@ -128,9 +128,16 @@ class RetrievalIndex:
             if old and old[0] != BRAINVECTOR_VERSION:
                 # Older generations keyed these projections differently; refresh()
                 # reindexes every concept because its brainvector_version is stale.
-                db.execute("DROP TABLE IF EXISTS sparse_features")
-                db.execute("DROP TABLE IF EXISTS feature_df")
-                db.execute("DELETE FROM chunk_fts")
+                # One transaction with the version bump: the server and the CLI may
+                # both open the index at once, and only the first should do this.
+                db.executescript(
+                    "BEGIN IMMEDIATE;"
+                    "DROP TABLE IF EXISTS sparse_features;"
+                    "DROP TABLE IF EXISTS feature_df;"
+                    "DROP TABLE IF EXISTS chunk_fts;"
+                    "UPDATE index_state SET value='%s' WHERE key='brainvector_version';"
+                    "COMMIT;" % BRAINVECTOR_VERSION
+                )
             db.executescript(SCHEMA_SQL)
             state = {
                 "schema_version": str(SCHEMA_VERSION),
