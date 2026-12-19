@@ -115,6 +115,9 @@ class RetrievalIndex:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA journal_mode=WAL")
+        # Statement journals for large DDL/DML otherwise spill to the temp dir,
+        # which is a 64 MB tmpfs in the production container.
+        db.execute("PRAGMA temp_store=MEMORY")
         return db
 
     def _migrate(self) -> None:
