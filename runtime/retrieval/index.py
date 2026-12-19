@@ -128,16 +128,12 @@ class RetrievalIndex:
             if old and old[0] != BRAINVECTOR_VERSION:
                 # Older generations keyed these projections differently; refresh()
                 # reindexes every concept because its brainvector_version is stale.
-                # One transaction with the version bump: the server and the CLI may
-                # both open the index at once, and only the first should do this.
-                db.executescript(
-                    "BEGIN IMMEDIATE;"
-                    "DROP TABLE IF EXISTS sparse_features;"
-                    "DROP TABLE IF EXISTS feature_df;"
-                    "DROP TABLE IF EXISTS chunk_fts;"
-                    "UPDATE index_state SET value='%s' WHERE key='brainvector_version';"
-                    "COMMIT;" % BRAINVECTOR_VERSION
-                )
+                # Autocommit DDL on purpose: inside a transaction SQLite spools every
+                # freed page to a statement journal in the temp dir, which is a 64 MB
+                # tmpfs in production. Each drop is idempotent and the stored version
+                # is only bumped below, so an interrupted migration simply reruns.
+                for table in ("sparse_features", "feature_df", "chunk_fts"):
+                    db.execute("DROP TABLE IF EXISTS %s" % table)
             db.executescript(SCHEMA_SQL)
             state = {
                 "schema_version": str(SCHEMA_VERSION),
