@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS chunk_links (
     relation TEXT NOT NULL DEFAULT 'links_to'
 );
 CREATE INDEX IF NOT EXISTS idx_links_target ON chunk_links(target);
+CREATE INDEX IF NOT EXISTS idx_links_chunk ON chunk_links(chunk_id);
 CREATE TABLE IF NOT EXISTS chunk_usage (
     chunk_id TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
     caller_id TEXT NOT NULL,
@@ -62,12 +63,14 @@ CREATE TABLE IF NOT EXISTS chunk_usage (
     last_used_at TEXT,
     PRIMARY KEY(chunk_id, caller_id)
 );
+-- weight is tf/max_tf only; IDF is applied at query time so one changed file
+-- never forces a corpus-wide rewrite. chunk_key = index._chunk_key(chunk_id).
 CREATE TABLE IF NOT EXISTS sparse_features (
-    chunk_id TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
+    chunk_key INTEGER NOT NULL,
     feature TEXT NOT NULL,
     weight REAL NOT NULL,
-    PRIMARY KEY(chunk_id, feature)
-);
+    PRIMARY KEY(chunk_key, feature)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_sparse_feature ON sparse_features(feature);
 CREATE TABLE IF NOT EXISTS fingerprints (
     fingerprint_id TEXT PRIMARY KEY,
@@ -81,6 +84,7 @@ CREATE TABLE IF NOT EXISTS fingerprints (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_fingerprints_concept ON fingerprints(concept_id);
 CREATE TABLE IF NOT EXISTS external_vectors (
     chunk_id TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
     vector_provider_id TEXT NOT NULL,

@@ -218,3 +218,23 @@ def test_session_capture_is_redacted_and_idempotent(tmp_path):
     assert content.count("event_id:") == 1
     assert "[REDACTED]" in content
     assert "abc123456789012345" not in content
+
+
+def test_refresh_only_rewrites_projections_of_changed_documents(tmp_path):
+    index = index_for(tmp_path)
+    index.refresh()
+    vault = tmp_path / "store"
+    key_of = "SELECT chunk_key,feature,weight FROM sparse_features ORDER BY 1,2"
+    with index._connect() as db:
+        before = db.execute(key_of).fetchall()
+    (vault / "Knowledge" / "extra.md").write_text("# Extra\n\nUnrelated zebra note.\n", encoding="utf-8")
+    assert index.refresh()["files_reparsed"] == 1
+    with index._connect() as db:
+        after = db.execute(key_of).fetchall()
+    assert set(before) <= set(after)  # untouched chunks keep identical rows
+    (vault / "Knowledge" / "extra.md").unlink()
+    assert index.refresh()["files_deleted"] == 1
+    with index._connect() as db:
+        assert db.execute(key_of).fetchall() == before
+        assert not db.execute("SELECT 1 FROM chunk_fts WHERE chunk_fts MATCH 'zebra'").fetchone()
+    assert index.verify()["ok"]

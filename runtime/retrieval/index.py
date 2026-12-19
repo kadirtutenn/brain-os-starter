@@ -27,7 +27,7 @@ from runtime.ranking.hybrid import RANKER_VERSION
 from runtime.retrieval.schema import SCHEMA_SQL, SCHEMA_VERSION
 from runtime.retrieval.tokenize import TOKENIZER_VERSION, normalized_words, searchable_terms
 
-BRAINVECTOR_VERSION = "1.0.0"
+BRAINVECTOR_VERSION = "1.1.0"
 RECEIPT_TTL_DAYS = 14
 DEFAULT_CANDIDATES = 60
 
@@ -42,6 +42,15 @@ def _json(value: Any) -> str:
 
 def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _chunk_key(chunk_id: str) -> int:
+    """Stable integer key: FTS rowid and sparse_features key for a chunk.
+
+    ponytail: 63-bit hash, a collision raises IntegrityError on insert instead of
+    corrupting; switch to an INTEGER PRIMARY KEY on chunks if that ever fires.
+    """
+    return int.from_bytes(hashlib.sha256(chunk_id.encode("utf-8")).digest()[:8], "big") >> 1
 
 
 def _meta_values(value: Any) -> list[str]:
@@ -110,6 +119,17 @@ class RetrievalIndex:
 
     def _migrate(self) -> None:
         with self._connect() as db:
+            try:
+                old = db.execute(
+                    "SELECT value FROM index_state WHERE key='brainvector_version'"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                old = None
+            if old and old[0] != BRAINVECTOR_VERSION:
+                # Older generations keyed these projections differently; refresh()
+                # reindexes every concept because its brainvector_version is stale.
+                db.execute("DROP TABLE IF EXISTS sparse_features")
+                db.execute("DELETE FROM chunk_fts")
             db.executescript(SCHEMA_SQL)
             state = {
                 "schema_version": str(SCHEMA_VERSION),
@@ -137,11 +157,11 @@ class RetrievalIndex:
         return hashlib.sha256(raw).hexdigest(), path.stat().st_mtime_ns
 
     def _delete_concept(self, db: sqlite3.Connection, concept_id: str) -> None:
-        ids = [row[0] for row in db.execute(
+        keys = [(_chunk_key(row[0]),) for row in db.execute(
             "SELECT chunk_id FROM chunks WHERE concept_id=?", (concept_id,)
         )]
-        for chunk_id in ids:
-            db.execute("DELETE FROM chunk_fts WHERE chunk_id=?", (chunk_id,))
+        db.executemany("DELETE FROM chunk_fts WHERE rowid=?", keys)
+        db.executemany("DELETE FROM sparse_features WHERE chunk_key=?", keys)
         db.execute("DELETE FROM concepts WHERE concept_id=?", (concept_id,))
 
     def _index_document(self, db: sqlite3.Connection, path: Path, source_hash: str, mtime_ns: int) -> int:
@@ -162,13 +182,15 @@ class RetrievalIndex:
         chunks = chunk_document(document)
         tags = " ".join(_meta_values(document.frontmatter.get("tags")))
         for chunk in chunks:
-            self._insert_chunk(db, chunk, title, description, tags)
+            self._insert_chunk(db, chunk, title, description, tags, document.frontmatter)
         self._upsert_fingerprint(db, document, chunks, title, description)
         return len(chunks)
 
     def _insert_chunk(
-        self, db: sqlite3.Connection, chunk: Chunk, title: str, description: str, tags: str
+        self, db: sqlite3.Connection, chunk: Chunk, title: str, description: str, tags: str,
+        metadata: dict[str, Any],
     ) -> None:
+        ckey = _chunk_key(chunk.chunk_id)
         db.execute(
             """INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (chunk.chunk_id, chunk.concept_id, chunk.parent_chunk_id,
@@ -193,10 +215,27 @@ class RetrievalIndex:
             db.execute("INSERT INTO chunk_links VALUES (?,?,?,?,?)",
                        (chunk.chunk_id, "relation", target, source, relation))
         db.execute(
-            "INSERT INTO chunk_fts(chunk_id,title,heading,tags,description,identifiers,body) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (chunk.chunk_id, title, " ".join(chunk.heading_path), tags, description,
+            "INSERT INTO chunk_fts(rowid,chunk_id,title,heading,tags,description,identifiers,body) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (ckey, chunk.chunk_id, title, " ".join(chunk.heading_path), tags, description,
              " ".join(chunk.identifiers), chunk.content),
+        )
+        weighted = Counter(normalized_words(chunk.content))
+        weighted.update({term: count * 2.0 for term, count in Counter(
+            normalized_words(" ".join(chunk.heading_path))
+        ).items()})
+        weighted.update({term: count * 2.5 for term, count in Counter(
+            normalized_words(tags)
+        ).items()})
+        weighted.update({term: count * 2.0 for term, count in Counter(
+            normalized_words(title + " " + description)
+        ).items()})
+        for name in ("project", "scope", "type"):
+            weighted.update({term: 2.5 for term in normalized_words(str(metadata.get(name, "")))})
+        max_tf = max(weighted.values(), default=1.0)
+        db.executemany(
+            "INSERT INTO sparse_features VALUES (?,?,?)",
+            [(ckey, feature, count / max_tf) for feature, count in weighted.items()],
         )
 
     def _upsert_fingerprint(
@@ -239,39 +278,6 @@ class RetrievalIndex:
              _json([document.source_hash]), digest, provenance, 0, now, now),
         )
 
-    def _rebuild_sparse_features(self, db: sqlite3.Connection) -> None:
-        db.execute("DELETE FROM sparse_features")
-        rows = db.execute(
-            """SELECT c.chunk_id,c.content,c.heading_path,k.title,k.description,k.metadata_json
-               FROM chunks c JOIN concepts k ON k.concept_id=c.concept_id"""
-        ).fetchall()
-        raw_vectors: dict[str, Counter[str]] = {}
-        document_frequency: Counter[str] = Counter()
-        for row in rows:
-            metadata = json.loads(row[5])
-            weighted = Counter(normalized_words(row[1]))
-            weighted.update({term: count * 2.0 for term, count in Counter(
-                normalized_words(" ".join(json.loads(row[2])))
-            ).items()})
-            weighted.update({term: count * 2.5 for term, count in Counter(
-                normalized_words(" ".join(_meta_values(metadata.get("tags"))))
-            ).items()})
-            weighted.update({term: count * 2.0 for term, count in Counter(
-                normalized_words(row[3] + " " + row[4])
-            ).items()})
-            for key in ("project", "scope", "type"):
-                weighted.update({term: 2.5 for term in normalized_words(str(metadata.get(key, "")))})
-            raw_vectors[row[0]] = weighted
-            document_frequency.update(weighted.keys())
-        total = max(1, len(rows))
-        inserts: list[tuple[str, str, float]] = []
-        for chunk_id, counts in raw_vectors.items():
-            max_tf = max(counts.values(), default=1.0)
-            for feature, count in counts.items():
-                idf = math.log((total + 1) / (document_frequency[feature] + 1)) + 1.0
-                inserts.append((chunk_id, feature, float(count / max_tf * idf)))
-        db.executemany("INSERT INTO sparse_features VALUES (?,?,?)", inserts)
-
     def refresh(self) -> dict[str, Any]:
         """Incrementally reparse changed files and delete stale projections."""
         started = time.perf_counter()
@@ -298,7 +304,6 @@ class RetrievalIndex:
                 chunks_rebuilt += self._index_document(db, path, source_hash, mtime_ns)
                 files_reparsed += 1
             if files_reparsed or deleted:
-                self._rebuild_sparse_features(db)
                 self.retrieval_cache.clear()
                 self.fingerprint_cache.clear()
             commit = _git_commit(self.store)
@@ -321,6 +326,7 @@ class RetrievalIndex:
             db.execute("DELETE FROM context_receipts")
             db.execute("DELETE FROM retrieval_runs")
             db.execute("DELETE FROM chunk_fts")
+            db.execute("DELETE FROM sparse_features")
             db.execute("DELETE FROM concepts")
         self.parse_cache.clear()
         self.retrieval_cache.clear()
@@ -399,20 +405,24 @@ class RetrievalIndex:
             "fts_chunk_count": fts_chunks,
         }
 
-    def _query_vector(self, db: sqlite3.Connection, query: str) -> dict[str, float]:
-        counts = Counter(normalized_words(query))
-        total_chunks = db.execute("SELECT max(1,count(*)) FROM chunks").fetchone()[0]
-        vector: dict[str, float] = {}
-        max_tf = max(counts.values(), default=1)
-        for feature, count in counts.items():
+    def _idf(self, db: sqlite3.Connection, feature: str, cache: dict[str, float]) -> float:
+        if feature not in cache:
+            if "" not in cache:
+                cache[""] = db.execute("SELECT max(1,count(*)) FROM chunks").fetchone()[0]
             df = db.execute("SELECT count(*) FROM sparse_features WHERE feature=?", (feature,)).fetchone()[0]
-            vector[feature] = count / max_tf * (math.log((total_chunks + 1) / (df + 1)) + 1)
-        return vector
+            cache[feature] = math.log((cache[""] + 1) / (df + 1)) + 1.0
+        return cache[feature]
 
-    def _chunk_vector(self, db: sqlite3.Connection, chunk_id: str) -> dict[str, float]:
-        return {row[0]: row[1] for row in db.execute(
-            "SELECT feature,weight FROM sparse_features WHERE chunk_id=?", (chunk_id,)
-        )}
+    def _query_vector(self, db: sqlite3.Connection, query: str, idf: dict[str, float]) -> dict[str, float]:
+        counts = Counter(normalized_words(query))
+        max_tf = max(counts.values(), default=1)
+        return {feature: count / max_tf * self._idf(db, feature, idf) for feature, count in counts.items()}
+
+    def _chunk_vector(self, db: sqlite3.Connection, chunk_id: str, idf: dict[str, float]) -> dict[str, float]:
+        rows = db.execute(
+            "SELECT feature,weight FROM sparse_features WHERE chunk_key=?", (_chunk_key(chunk_id),)
+        ).fetchall()
+        return {row[0]: row[1] * self._idf(db, row[0], idf) for row in rows}
 
     def _metadata(self, db: sqlite3.Connection, chunk_id: str) -> dict[str, Any]:
         output: dict[str, Any] = {}
@@ -442,7 +452,8 @@ class RetrievalIndex:
                 (match, max(1, min(int(limit), 100))),
             ).fetchall()
             fts_ms = (time.perf_counter() - started) * 1000
-            query_vector = self._query_vector(db, query)
+            idf: dict[str, float] = {}
+            query_vector = self._query_vector(db, query, idf)
             query_terms = set(normalized_words(query))
             ranked: list[RankedCandidate] = []
             for position, row in enumerate(rows):
@@ -450,7 +461,7 @@ class RetrievalIndex:
                 if any(str(metadata.get(key, "")).lower() != str(value).lower()
                        for key, value in filters.items() if value not in (None, "")):
                     continue
-                chunk_vector = self._chunk_vector(db, row[0])
+                chunk_vector = self._chunk_vector(db, row[0], idf)
                 metadata_terms = set(normalized_words(" ".join(
                     str(metadata.get(key, "")) for key in ("type", "tags", "description", "project", "scope")
                 )))
